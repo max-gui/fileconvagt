@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/gob"
+	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 
@@ -379,6 +382,380 @@ func GetFromRepo(team, appname, envdc, version, region, filename string, c conte
 
 func GetRepoPath(team, appname, envdc, version, region string) string {
 	return "/consolver/" + team + "/" + appname + "/" + version + "/" + envdc + "/" + region + "/"
+}
+
+type RepoName string
+
+const (
+	FLS_AFLM RepoName = "fls-aflm" // replace with actual repo name
+)
+
+// type NexusWriterInfo struct {
+// 	Repo      string
+// 	FilePath  string
+// 	FileInfos []NexusFileInfo
+// }
+
+type NexusFileInfo struct {
+	Content  []byte
+	FileName string
+	MD5      string
+}
+
+func GetDownLoadUrl(repoName RepoName, path string) string {
+	// https://af-nexus-cqb-stg.paic.com.cn/repository/fls-aflm/dist/apps/test/3.821.64e3212/archagent.64e3211.tar.gz,
+	downUrl := fmt.Sprintf("%s/repository/%s/%s",
+		strings.TrimRight(*filesets.Nexusurl, "/"),
+		string(repoName), strings.TrimLeft(path, "/"))
+	u, _ := url.Parse(downUrl)
+	u.User = url.UserPassword(filesets.NexusRoUsr, filesets.NexusRoPass)
+	clientDownloadURL := u.String()
+	return clientDownloadURL
+}
+
+func WriteSomeToNexus(repoName RepoName, filePath string, fileInfos []NexusFileInfo, c context.Context) error {
+
+	log := logagent.RecreateWith(c)
+
+	if len(fileInfos) == 0 {
+		return fmt.Errorf("no files to write")
+	}
+
+	// 1. 构建 multipart 表单
+	body := &bytes.Buffer{}
+	writer := multipart.NewWriter(body)
+
+	// 填写公共目录字段（确保以 / 开头）
+	fpath := "/" + strings.TrimPrefix(filePath, "/")
+	if err := writer.WriteField("raw.directory", fpath); err != nil {
+		log.Panic("Failed to WriteField raw.directory:", err)
+	}
+
+	// 2. 循环写入多个文件：raw.asset1, raw.asset2, raw.asset3 ...（注意索引从 1 开始）
+	for i, f := range fileInfos {
+		idx := i + 1
+		filenameField := fmt.Sprintf("raw.asset%d.filename", idx)
+		assetField := fmt.Sprintf("raw.asset%d", idx)
+
+		if err := writer.WriteField(filenameField, f.FileName); err != nil {
+			return fmt.Errorf("Failed to WriteField %s: %v", filenameField, err)
+			// log.Panicf("Failed to WriteField %s: %v", filenameField, err)
+		}
+
+		filePart, err := writer.CreateFormFile(assetField, f.FileName)
+		if err != nil {
+			return fmt.Errorf("Failed to CreateFormFile %s: %v", assetField, err)
+			// log.Panicf("Failed to CreateFormFile %s: %v", assetField, err)
+		}
+
+		if _, err := io.Copy(filePart, bytes.NewReader(f.Content)); err != nil {
+			return fmt.Errorf("Failed to copy io for %s: %v", f.FileName, err)
+			// log.Panicf("Failed to copy io for %s: %v", f.FileName, err)
+		}
+	}
+
+	// 必须先 Close() 写入结束 boundary，再创建 Request
+	if err := writer.Close(); err != nil {
+		return fmt.Errorf("Failed to close writer: %v", err)
+		// log.Panic("Failed to close writer:", err)
+	}
+
+	// 3. 创建 HTTP 请求（直接传入 body，标准库会自动设置 ContentLength 和 GetBody）
+	targetURL := strings.TrimRight(*filesets.Nexusurl, "/") + "/service/rest/v1/components?repository=" + string(repoName)
+	req, err := http.NewRequestWithContext(c, http.MethodPost, targetURL, body)
+	if err != nil {
+		return fmt.Errorf("Failed to create HTTP request: %v", err)
+	}
+
+	req.SetBasicAuth(*filesets.Nexususr, *filesets.Nexuspass)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+
+	// 4. 发送请求并检查状态码
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("Failed to do HTTP request: %v", err)
+	}
+	defer resp.Body.Close()
+	isSuccess := resp.StatusCode == http.StatusNoContent ||
+		resp.StatusCode == http.StatusOK ||
+		resp.StatusCode == http.StatusCreated
+
+	if !isSuccess {
+		respBytes, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("Nexus upload failed, status: %s, body: %s", resp.Status, string(respBytes))
+	} else {
+		log.Info("Nexus upload succeeded")
+		// if remoteResult, err := VerifyNexusFilesMD5(repoName, filePath, fileInfos, c); err != nil {
+		// 	return nil, fmt.Errorf("Failed to verify Nexus files MD5: %v", err)
+		// } else {
+		// 	log.Info("Nexus files MD5 verified successfully")
+		// 	return remoteResult, nil
+		// }
+		return nil
+	}
+}
+
+// DeleteFromNexus 删除 Nexus 仓库中指定目录路径（group）下的所有资产，并返回实际删除的资产路径列表
+func DeleteFromNexus(repoName RepoName, filePath string, c context.Context) ([]string, error) {
+	log := logagent.RecreateWith(c)
+
+	cleanGroup := "/" + strings.Trim(filePath, "/")
+	if cleanGroup == "/" {
+		return nil, fmt.Errorf("refuse to delete root path '/' in repo %s", repoName)
+	}
+
+	// 1. 查询该 group 目录下的全量资产（内置 continuationToken 自动翻页）
+	items, err := SearchNexusAssets(c, SearchAssetsParams{
+		Repository: string(repoName),
+		Group:      cleanGroup,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to search nexus assets in group %s: %w", cleanGroup, err)
+	}
+
+	if len(items) == 0 {
+		log.Infof("Nexus group already empty or absent, skip delete: repo=%s, group=%s", repoName, cleanGroup)
+		return []string{}, nil
+	}
+
+	// 2. 循环调用 DELETE /service/rest/v1/assets/{id} 删除全部资产，并收集已删除路径
+	baseURL := strings.TrimRight(*filesets.Nexusurl, "/")
+	deletedFiles := make([]string, 0, len(items))
+
+	for _, item := range items {
+		if item.ID == "" {
+			continue
+		}
+		delURL := fmt.Sprintf("%s/service/rest/v1/assets/%s", baseURL, url.PathEscape(item.ID))
+		req, reqErr := http.NewRequestWithContext(c, http.MethodDelete, delURL, nil)
+		if reqErr != nil {
+			return deletedFiles, fmt.Errorf("failed to create nexus delete request for %s: %w", item.Path, reqErr)
+		}
+		req.SetBasicAuth(*filesets.Nexususr, *filesets.Nexuspass)
+
+		resp, doErr := http.DefaultClient.Do(req)
+		if doErr != nil {
+			return deletedFiles, fmt.Errorf("failed to do nexus delete request for %s: %w", item.Path, doErr)
+		}
+		respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		resp.Body.Close()
+
+		if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound {
+			return deletedFiles, fmt.Errorf("nexus delete asset %s (id=%s) failed, status: %s, body: %s",
+				item.Path, item.ID, resp.Status, strings.TrimSpace(string(respBytes)))
+		}
+		deletedFiles = append(deletedFiles, item.Path)
+		log.Infof("Nexus asset deleted: repo=%s, path=%s, id=%s", repoName, item.Path, item.ID)
+	}
+
+	return deletedFiles, nil
+}
+
+// VerifyNexusFilesMD5 批量校验 fileInfos 中所有设置了 MD5 的文件是否与 Nexus 一致
+func VerifyNexusFilesMD5(repoName RepoName, filePath string, fileInfos []NexusFileInfo, c context.Context) (map[string]NexusAssetInfo, error) {
+	log := logagent.RecreateWith(c)
+	filePathMap := make(map[string]string)
+	fileMD5Map := make(map[string]string)
+	for _, f := range fileInfos {
+		expectedMD5 := strings.TrimSpace(f.MD5)
+		if expectedMD5 == "" {
+			continue
+		}
+		var assetPath = filePath + "/" + f.FileName
+		filePathMap[f.FileName] = assetPath
+		fileMD5Map[f.FileName] = expectedMD5
+	}
+
+	remoteResult, err := FetchNexusFileMD5(repoName, filePath, filePathMap, c)
+	if err != nil {
+		return nil, fmt.Errorf("verify md5 for %s failed: %w", filePath, err)
+	}
+
+	for filename, expectedMD5 := range fileMD5Map {
+		expectedMD5 = strings.TrimSpace(expectedMD5)
+		if expectedMD5 == "" {
+			continue
+		}
+		assetInfo, ok := remoteResult[filename]
+		if !ok {
+			return nil, fmt.Errorf("no remote md5 found for %s", filename)
+		}
+		remoteMD5Value := strings.TrimSpace(assetInfo.Checksum.MD5)
+		if !strings.EqualFold(expectedMD5, remoteMD5Value) {
+			return nil, fmt.Errorf("md5 mismatch for %s: expected %s, got %s from nexus", filename, expectedMD5, remoteMD5Value)
+		}
+		log.Infof("MD5 verified for %s: %s", filename, remoteMD5Value)
+	}
+	return remoteResult, nil
+}
+
+func FetchNexusFileMD5(repoName RepoName, filePath string, filePathMap map[string]string, c context.Context) (map[string]NexusAssetInfo, error) {
+
+	assetsMap, err := FetchNexusAssetInfo(repoName, filePath, "", c)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(assetsMap) == 0 {
+		return nil, fmt.Errorf("no assets found for %s/ in repo %s", filePath, repoName)
+	}
+
+	md5Map := make(map[string]NexusAssetInfo)
+
+	for filename, assetPath := range filePathMap {
+		assetPath = strings.TrimPrefix(assetPath, "/")
+		if asset, ok := assetsMap[assetPath]; ok {
+			md5Map[filename] = asset
+		} else {
+			md5Map[filename] = NexusAssetInfo{}
+		}
+	}
+	// 取第一个资产的 MD5
+	return md5Map, nil
+}
+
+// NexusAssetInfo 对应 Nexus Search Assets API 返回的单个资产结构
+type NexusAssetInfo struct {
+	ID           string `json:"id"`
+	DownloadURL  string `json:"downloadUrl"`
+	Path         string `json:"path"`
+	Repository   string `json:"repository"`
+	Format       string `json:"format"`
+	ContentType  string `json:"contentType"`
+	LastModified string `json:"lastModified"`
+	Checksum     struct {
+		SHA1   string `json:"sha1"`
+		SHA256 string `json:"sha256"`
+		SHA512 string `json:"sha512"`
+		MD5    string `json:"md5"`
+	} `json:"checksum"`
+}
+
+// FetchNexusAssetInfo 查询 Nexus 仓库中指定目录和文件名的完整资产信息
+func FetchNexusAssetInfo(repoName RepoName, filePath, fileName string, c context.Context) (map[string]NexusAssetInfo, error) {
+	baseURL := strings.TrimRight(*filesets.Nexusurl, "/")
+	group := "/" + strings.Trim(filePath, "/")
+	assetsMap := make(map[string]NexusAssetInfo)
+	// 构造 /service/rest/v1/search/assets?repository=xxx&group=/xxx&name=xxx
+	q := url.Values{}
+	q.Set("repository", string(repoName))
+	q.Set("group", group)
+	q.Set("name", fileName)
+
+	searchURL := fmt.Sprintf("%s/service/rest/v1/search/assets?%s", baseURL, q.Encode())
+	// /service/rest/v1/search/assets?repository=fls-aflm&group=/dist/apps/arch-spells/3.821.64e3211
+	log.Printf("Fetching Nexus asset info from URL: %s", searchURL)
+	req, err := http.NewRequestWithContext(c, http.MethodGet, searchURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.SetBasicAuth(*filesets.Nexususr, *filesets.Nexuspass)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("GET %s returned status %d: %s", searchURL, resp.StatusCode, string(b))
+	}
+
+	var result struct {
+		Items []NexusAssetInfo `json:"items"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("decode nexus search response failed: %w", err)
+	}
+
+	if len(result.Items) == 0 {
+		return nil, fmt.Errorf("asset not found in nexus: repo=%s, group=%s, name=%s", repoName, group, fileName)
+	}
+
+	for _, item := range result.Items {
+		assetsMap[item.Path] = item
+	}
+	return assetsMap, nil
+}
+
+// SearchAssetsParams 通用查询参数
+type SearchAssetsParams struct {
+	Repository string
+	Group      string // 支持精确路径或通配符，如 "/dist/apps/arch-spells/*"
+	Name       string // 支持通配符，如 "*.tar.gz"
+	Q          string // 关键字搜索
+	Sort       string // "group", "name", "version", "repository"
+	Direction  string // "asc" 或 "desc"
+}
+
+// SearchNexusAssets 底层通用查询接口（自动处理 continuationToken 翻页，返回全量匹配的资产）
+func SearchNexusAssets(ctx context.Context, params SearchAssetsParams) ([]NexusAssetInfo, error) {
+	baseURL := strings.TrimRight(*filesets.Nexusurl, "/")
+	var allItems []NexusAssetInfo
+	token := ""
+
+	for {
+		q := url.Values{}
+		if params.Repository != "" {
+			q.Set("repository", params.Repository)
+		}
+		if params.Group != "" {
+			q.Set("group", params.Group)
+		}
+		if params.Name != "" {
+			q.Set("name", params.Name)
+		}
+		if params.Q != "" {
+			q.Set("q", params.Q)
+		}
+		if params.Sort != "" {
+			q.Set("sort", params.Sort)
+		}
+		if params.Direction != "" {
+			q.Set("direction", params.Direction)
+		}
+		if token != "" {
+			q.Set("continuationToken", token)
+		}
+
+		searchURL := fmt.Sprintf("%s/service/rest/v1/search/assets?%s", baseURL, q.Encode())
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, searchURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.SetBasicAuth(*filesets.Nexususr, *filesets.Nexuspass)
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			b, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			return nil, fmt.Errorf("nexus search failed (%d): %s", resp.StatusCode, string(b))
+		}
+
+		var result struct {
+			Items             []NexusAssetInfo `json:"items"`
+			ContinuationToken *string          `json:"continuationToken"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&result)
+		resp.Body.Close()
+		if err != nil {
+			return nil, fmt.Errorf("decode nexus response failed: %w", err)
+		}
+
+		allItems = append(allItems, result.Items...)
+
+		if result.ContinuationToken == nil || *result.ContinuationToken == "" {
+			break
+		}
+		token = *result.ContinuationToken
+	}
+
+	return allItems, nil
 }
 
 func WriteToNexusInter(bodystring, repo, filename string, getPath func() string, c context.Context) {
